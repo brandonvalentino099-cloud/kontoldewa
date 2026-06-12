@@ -1,0 +1,120 @@
+name: build
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "session minutes"
+        required: false
+        default: "340"
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: setup
+        shell: bash
+        env:
+          PW: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PW:-}" ]; then echo "RDP_PASSWORD empty" >&2; exit 1; fi
+
+          echo "runner:${PW}" | sudo chpasswd
+          sudo usermod -aG sudo runner || true
+
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            xrdp xfce4 xfce4-terminal dbus-x11 x11-xserver-utils \
+            xorgxrdp policykit-1
+
+          echo "xfce4-session" | sudo tee /home/runner/.xsession >/dev/null
+          sudo chown runner:runner /home/runner/.xsession
+          sudo chmod 644 /home/runner/.xsession
+
+          sudo tee /etc/xrdp/startwm.sh >/dev/null <<'EOF'
+          #!/bin/sh
+          if [ -r /etc/default/locale ]; then . /etc/default/locale; export LANG LANGUAGE; fi
+          exec /usr/bin/startxfce4
+          EOF
+          sudo chmod +x /etc/xrdp/startwm.sh
+
+          sudo adduser xrdp ssl-cert || true
+          sudo systemctl enable --now xrdp
+          sudo systemctl restart xrdp
+
+      - name: configure
+        shell: bash
+        run: |
+          set +e
+
+          sudo systemctl stop apport.service apport-autoreport.service 2>/dev/null
+          sudo systemctl disable apport.service apport-autoreport.service 2>/dev/null
+          sudo systemctl mask apport.service 2>/dev/null
+
+          for s in snapd snapd.socket snapd.seeded.service ModemManager packagekit cups cups-browsed avahi-daemon unattended-upgrades motd-news.timer apt-daily.timer apt-daily-upgrade.timer; do
+            sudo systemctl stop "$s" 2>/dev/null
+            sudo systemctl disable "$s" 2>/dev/null
+            sudo systemctl mask "$s" 2>/dev/null
+          done
+
+          sudo sysctl -w vm.swappiness=10 2>/dev/null
+          sudo sysctl -w net.ipv4.tcp_low_latency=1 2>/dev/null
+          sudo sysctl -w net.ipv4.tcp_fastopen=3 2>/dev/null
+          sudo sysctl -w net.core.default_qdisc=fq 2>/dev/null
+          sudo sysctl -w net.ipv4.tcp_congestion_control=bbr 2>/dev/null
+          sudo sysctl -w net.core.rmem_max=16777216 2>/dev/null
+          sudo sysctl -w net.core.wmem_max=16777216 2>/dev/null
+
+          if command -v cpupower >/dev/null 2>&1; then
+            sudo cpupower frequency-set -g performance 2>/dev/null
+          else
+            for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+              [ -w "$g" ] && echo performance | sudo tee "$g" >/dev/null
+            done
+          fi
+
+          if command -v ufw >/dev/null 2>&1; then
+            sudo ufw --force disable 2>/dev/null
+          fi
+
+          sudo journalctl --vacuum-size=50M 2>/dev/null
+
+          set -e
+          echo "configure done"
+
+      - name: connect
+        shell: bash
+        env:
+          TK: ${{ secrets.TS_AUTHKEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TK:-}" ]; then echo "TS_AUTHKEY empty" >&2; exit 1; fi
+
+          curl -fsSL https://tailscale.com/install.sh | sudo sh
+
+          sudo systemctl enable --now tailscaled
+          sleep 2
+
+          sudo tailscale up \
+            --authkey="${TK}" \
+            --hostname=ci-box-linux \
+            --accept-routes \
+            --ssh \
+            --timeout=60s
+
+          sleep 3
+          sudo tailscale ip -4
+
+      - name: run
+        shell: bash
+        run: |
+          m="${{ github.event.inputs.minutes }}"
+          if ! [[ "$m" =~ ^[0-9]+$ ]] || [ "$m" -le 0 ] || [ "$m" -gt 345 ]; then
+            m=340
+          fi
+          for ((i=1; i<=m; i++)); do
+            sleep 60
+          done
