@@ -41,6 +41,7 @@ jobs:
           sudo usermod -aG sudo runner || true
 
           export DEBIAN_FRONTEND=noninteractive
+          sudo apt-mark hold firefox chromium-browser 2>/dev/null || true
           sudo apt-get update -y
           sudo apt-get install -y --no-install-recommends \
             xrdp xfce4 xfce4-terminal dbus-x11 x11-xserver-utils \
