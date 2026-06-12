@@ -21,6 +21,22 @@ jobs:
           set -euo pipefail
           if [ -z "${PW:-}" ]; then echo "RDP_PASSWORD empty" >&2; exit 1; fi
 
+          sudo systemctl stop unattended-upgrades.service apt-daily.service apt-daily-upgrade.service 2>/dev/null || true
+          sudo systemctl disable unattended-upgrades.service apt-daily.service apt-daily-upgrade.service 2>/dev/null || true
+          sudo systemctl mask unattended-upgrades.service apt-daily.service apt-daily-upgrade.service 2>/dev/null || true
+          sudo killall -9 apt apt-get unattended-upgrade 2>/dev/null || true
+
+          for i in {1..60}; do
+            if ! sudo fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 \
+               && ! sudo fuser /var/lib/dpkg/lock >/dev/null 2>&1 \
+               && ! sudo fuser /var/lib/apt/lists/lock >/dev/null 2>&1; then
+              break
+            fi
+            echo "waiting apt lock... ($i/60)"
+            sleep 3
+          done
+          sudo dpkg --configure -a 2>/dev/null || true
+
           echo "runner:${PW}" | sudo chpasswd
           sudo usermod -aG sudo runner || true
 
@@ -54,7 +70,7 @@ jobs:
           sudo systemctl disable apport.service apport-autoreport.service 2>/dev/null
           sudo systemctl mask apport.service 2>/dev/null
 
-          for s in snapd snapd.socket snapd.seeded.service ModemManager packagekit cups cups-browsed avahi-daemon unattended-upgrades motd-news.timer apt-daily.timer apt-daily-upgrade.timer; do
+          for s in snapd snapd.socket snapd.seeded.service ModemManager cups cups-browsed avahi-daemon motd-news.timer apt-daily.timer apt-daily-upgrade.timer; do
             sudo systemctl stop "$s" 2>/dev/null
             sudo systemctl disable "$s" 2>/dev/null
             sudo systemctl mask "$s" 2>/dev/null
