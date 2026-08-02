@@ -10,128 +10,152 @@ on:
 
 jobs:
   run:
-    runs-on: ubuntu-24.04
+    runs-on: windows-2022
     timeout-minutes: 350
     steps:
       - name: setup
-        shell: bash
+        shell: pwsh
         env:
           PW: ${{ secrets.RDP_PASSWORD }}
         run: |
-          set -euo pipefail
-          if [ -z "${PW:-}" ]; then echo "RDP_PASSWORD empty" >&2; exit 1; fi
-
-          sudo systemctl stop unattended-upgrades.service apt-daily.service apt-daily-upgrade.service 2>/dev/null || true
-          sudo systemctl disable unattended-upgrades.service apt-daily.service apt-daily-upgrade.service 2>/dev/null || true
-          sudo systemctl mask unattended-upgrades.service apt-daily.service apt-daily-upgrade.service 2>/dev/null || true
-          sudo killall -9 apt apt-get unattended-upgrade 2>/dev/null || true
-
-          for i in {1..60}; do
-            if ! sudo fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 \
-               && ! sudo fuser /var/lib/dpkg/lock >/dev/null 2>&1 \
-               && ! sudo fuser /var/lib/apt/lists/lock >/dev/null 2>&1; then
-              break
-            fi
-            echo "waiting apt lock... ($i/60)"
-            sleep 3
-          done
-          sudo dpkg --configure -a 2>/dev/null || true
-
-          echo "runner:${PW}" | sudo chpasswd
-          sudo usermod -aG sudo runner || true
-
-          export DEBIAN_FRONTEND=noninteractive
-          sudo apt-mark hold firefox chromium-browser 2>/dev/null || true
-          sudo apt-get update -y
-          sudo apt-get install -y --no-install-recommends \
-            xrdp xfce4 xfce4-terminal dbus-x11 x11-xserver-utils \
-            xorgxrdp policykit-1
-
-          echo "xfce4-session" | sudo tee /home/runner/.xsession >/dev/null
-          sudo chown runner:runner /home/runner/.xsession
-          sudo chmod 644 /home/runner/.xsession
-
-          sudo tee /etc/xrdp/startwm.sh >/dev/null <<'EOF'
-          #!/bin/sh
-          if [ -r /etc/default/locale ]; then . /etc/default/locale; export LANG LANGUAGE; fi
-          exec /usr/bin/startxfce4
-          EOF
-          sudo chmod +x /etc/xrdp/startwm.sh
-
-          sudo adduser xrdp ssl-cert || true
-          sudo systemctl enable --now xrdp
-          sudo systemctl restart xrdp
+          if (-not $env:PW) { throw "RDP_PASSWORD empty" }
+          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
+          Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'
+          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name UserAuthentication -Value 0
+          Set-LocalUser -Name runneradmin -Password (ConvertTo-SecureString $env:PW -AsPlainText -Force)
 
       - name: configure
-        shell: bash
+        shell: pwsh
         run: |
-          set +e
+          $ErrorActionPreference = 'Continue'
 
-          sudo systemctl stop apport.service apport-autoreport.service 2>/dev/null
-          sudo systemctl disable apport.service apport-autoreport.service 2>/dev/null
-          sudo systemctl mask apport.service 2>/dev/null
+          try {
+            Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop
+            Set-MpPreference -DisableScriptScanning $true -DisableBehaviorMonitoring $true -DisableIOAVProtection $true -ErrorAction SilentlyContinue
+          } catch {
+            Add-MpPreference -ExclusionPath "C:\Users\runneradmin" -ErrorAction SilentlyContinue
+          }
 
-          for s in snapd snapd.socket snapd.seeded.service ModemManager cups cups-browsed avahi-daemon motd-news.timer apt-daily.timer apt-daily-upgrade.timer; do
-            sudo systemctl stop "$s" 2>/dev/null
-            sudo systemctl disable "$s" 2>/dev/null
-            sudo systemctl mask "$s" 2>/dev/null
-          done
+          $svc = @(
+            'WSearch','SysMain','DiagTrack','Spooler','MapsBroker','WbioSrvc',
+            'XblAuthManager','XblGameSave','XboxGipSvc','XboxNetApiSvc',
+            'stisvc','TrkWks','WMPNetworkSvc','wcncsvc','WpcMonSvc'
+          )
+          foreach ($s in $svc) {
+            try {
+              Stop-Service $s -Force -ErrorAction SilentlyContinue
+              Set-Service $s -StartupType Disabled -ErrorAction SilentlyContinue
+            } catch {}
+          }
 
-          sudo sysctl -w vm.swappiness=10 2>/dev/null
-          sudo sysctl -w net.ipv4.tcp_low_latency=1 2>/dev/null
-          sudo sysctl -w net.ipv4.tcp_fastopen=3 2>/dev/null
-          sudo sysctl -w net.core.default_qdisc=fq 2>/dev/null
-          sudo sysctl -w net.ipv4.tcp_congestion_control=bbr 2>/dev/null
-          sudo sysctl -w net.core.rmem_max=16777216 2>/dev/null
-          sudo sysctl -w net.core.wmem_max=16777216 2>/dev/null
+          try {
+            powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c
+          } catch {}
 
-          if command -v cpupower >/dev/null 2>&1; then
-            sudo cpupower frequency-set -g performance 2>/dev/null
-          else
-            for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
-              [ -w "$g" ] && echo performance | sudo tee "$g" >/dev/null
-            done
-          fi
+          try {
+            $vfx = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects'
+            New-Item -Path $vfx -Force | Out-Null
+            Set-ItemProperty $vfx -Name VisualFXSetting -Value 2
+            Set-ItemProperty 'HKCU:\Control Panel\Desktop' -Name Wallpaper -Value "" -ErrorAction SilentlyContinue
+            Set-ItemProperty 'HKCU:\Control Panel\Desktop' -Name FontSmoothing -Value "0" -ErrorAction SilentlyContinue
+            Set-ItemProperty 'HKCU:\Control Panel\Desktop' -Name DragFullWindows -Value "0" -ErrorAction SilentlyContinue
+            Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name EnableTransparency -Value 0 -Type DWord -ErrorAction SilentlyContinue
+            Set-ItemProperty 'HKCU:\Control Panel\Desktop\WindowMetrics' -Name MinAnimate -Value 0 -Type String -ErrorAction SilentlyContinue
+          } catch {}
 
-          if command -v ufw >/dev/null 2>&1; then
-            sudo ufw --force disable 2>/dev/null
-          fi
+          try {
+            Set-ItemProperty 'HKCU:\System\GameConfigStore' -Name GameDVR_Enabled -Value 0 -Type DWord -ErrorAction SilentlyContinue
+            Set-ItemProperty 'HKLM:\Software\Policies\Microsoft\Windows\GameDVR' -Name AllowGameDVR -Value 0 -Type DWord -ErrorAction SilentlyContinue
+            Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR' -Name AppCaptureEnabled -Value 0 -Type DWord -ErrorAction SilentlyContinue
+          } catch {}
 
-          sudo journalctl --vacuum-size=50M 2>/dev/null
+          try {
+            Get-NetAdapter | Set-NetAdapterAdvancedProperty -DisplayName "Interrupt Moderation" -DisplayValue "Disabled" -ErrorAction SilentlyContinue
+            Get-NetAdapter | Set-NetAdapterAdvancedProperty -DisplayName "Flow Control" -DisplayValue "Disabled" -ErrorAction SilentlyContinue
+          } catch {}
 
-          set -e
-          echo "configure done"
+          try {
+            Set-ItemProperty 'HKLM:\System\CurrentControlSet\Services\Tcpip\Parameters' -Name TCPNoDelay -Value 1 -Type DWord -ErrorAction SilentlyContinue
+            Set-ItemProperty 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile' -Name NetworkThrottlingIndex -Value 0xffffffff -Type DWord -ErrorAction SilentlyContinue
+          } catch {}
+
+          try {
+            $pf = Get-CimInstance -ClassName Win32_PageFileSetting -ErrorAction SilentlyContinue
+            if ($pf) {
+              $pf.InitialSize = 2048
+              $pf.MaximumSize = 4096
+              Set-CimInstance -InputObject $pf
+            }
+          } catch {}
+
+          try {
+            Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\PriorityControl' -Name Win32PrioritySeparation -Value 38 -Type DWord -ErrorAction SilentlyContinue
+          } catch {}
+
+          try {
+            fsutil behavior set DisableLastAccess 1 | Out-Null
+            fsutil behavior set Disable8dot3 1 | Out-Null
+          } catch {}
+
+          try {
+            Set-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Policies\System' -Name EnableErrorReporting -Value 0 -Type DWord -ErrorAction SilentlyContinue
+            Set-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update' -Name AUOptions -Value 1 -Type DWord -ErrorAction SilentlyContinue
+          } catch {}
+
+          try {
+            powercfg /change pci-express-link-power-management 0 2>$null
+            powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX 100 2>$null
+            powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMIN 100 2>$null
+            powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR CPMAXCORES 100 2>$null
+            powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR CPMINCORES 100 2>$null
+            powercfg /setactive SCHEME_CURRENT 2>$null
+          } catch {}
+
+          try {
+            Disable-ScheduledTask -TaskName "\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser" -ErrorAction SilentlyContinue
+            Disable-ScheduledTask -TaskName "\Microsoft\Windows\Application Experience\ProgramDataUpdater" -ErrorAction SilentlyContinue
+            Disable-ScheduledTask -TaskName "\Microsoft\Windows\Autochk\Proxy" -ErrorAction SilentlyContinue
+            Disable-ScheduledTask -TaskName "\Microsoft\Windows\Customer Experience Improvement Program\Consolidator" -ErrorAction SilentlyContinue
+            Disable-ScheduledTask -TaskName "\Microsoft\Windows\Customer Experience Improvement Program\UsbCeip" -ErrorAction SilentlyContinue
+            Disable-ScheduledTask -TaskName "\Microsoft\Windows\DiskDiagnostic\Microsoft-Windows-DiskDiagnosticDataCollector" -ErrorAction SilentlyContinue
+          } catch {}
 
       - name: connect
-        shell: bash
+        shell: pwsh
         env:
           TK: ${{ secrets.TS_AUTHKEY }}
         run: |
-          set -euo pipefail
-          if [ -z "${TK:-}" ]; then echo "TS_AUTHKEY empty" >&2; exit 1; fi
-
-          curl -fsSL https://tailscale.com/install.sh | sudo sh
-
-          sudo systemctl enable --now tailscaled
-          sleep 2
-
-          sudo tailscale up \
-            --authkey="${TK}" \
-            --hostname=ci-box-linux \
-            --accept-routes \
-            --ssh \
-            --timeout=60s
-
-          sleep 3
-          sudo tailscale ip -4
+          if (-not $env:TK) { throw "TS_AUTHKEY empty" }
+          $tmp = $env:RUNNER_TEMP
+          Add-MpPreference -ExclusionPath $tmp -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath 'C:\Program Files\Tailscale' -ErrorAction SilentlyContinue
+          $msi = "$tmp\ts.msi"
+          Invoke-WebRequest 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' -OutFile $msi
+          Start-Process msiexec.exe -ArgumentList '/i',$msi,'/quiet','/norestart' -Wait -PassThru | Out-Null
+          $ts = $null
+          $paths = @(
+            'C:\Program Files\Tailscale\tailscale.exe',
+            'C:\Program Files (x86)\Tailscale\tailscale.exe'
+          )
+          foreach ($pt in $paths) {
+            if (Test-Path $pt) { $ts = $pt; break }
+          }
+          if (-not $ts) {
+            $ts = (Get-ChildItem -Path 'C:\Program Files' -Recurse -Filter 'tailscale.exe' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          }
+          if (-not $ts) {
+            $ts = (Get-Command tailscale.exe -ErrorAction SilentlyContinue).Source
+          }
+          if (-not $ts) { throw "tailscale.exe not found after install" }
+          & $ts up --authkey=$env:TK --hostname=ci-box --accept-routes --timeout=60s
+          Start-Sleep 5
+          & $ts ip -4
 
       - name: run
-        shell: bash
+        shell: pwsh
         run: |
-          m="${{ github.event.inputs.minutes }}"
-          if ! [[ "$m" =~ ^[0-9]+$ ]] || [ "$m" -le 0 ] || [ "$m" -gt 345 ]; then
-            m=340
-          fi
-          for ((i=1; i<=m; i++)); do
-            sleep 60
-          done
+          $m = [int]"${{ github.event.inputs.minutes }}"
+          if ($m -le 0 -or $m -gt 345) { $m = 340 }
+          for ($i = 1; $i -le $m; $i++) {
+            Start-Sleep 60
+          }
